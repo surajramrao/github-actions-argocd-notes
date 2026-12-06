@@ -1,58 +1,56 @@
+# Java/Maven PR validation on EKS
+
+PR validation is the pre-merge part of CI. Post-merge CI builds, scans and publishes the production image and proposes a GitOps digest update. PR validation does not publish images or deploy.
+
+## 1. ARC and credentials
+
+Use a dedicated, isolated EKS runner pool for trusted internal PRs only. Do not attach production IAM roles or expose production networks to runner pods. For public repositories and untrusted fork PRs use GitHub-hosted runners with no sensitive credentials; never use pull_request_target to execute untrusted code. Restrict runner groups to approved repositories, use ephemeral runners, network policies and least privilege.
+
+Store GitHub App credentials in AWS Secrets Manager under eks/github-runner-app, with JSON properties app_id, app_installation_id and app_private_key. Provision the secret securely outside Git; never commit actual values or put them in shell history. Grant only the ESO authentication identity secretsmanager:GetSecretValue and DescribeSecret on the specific secret ARN (and kms:Decrypt on its customer-managed key if required). The IAM trust policy for IRSA must restrict the OIDC subject to system:serviceaccount:arc-runners:secrets-sync-sa and audience to sts.amazonaws.com. Do not grant this role to runner pods. Pod Identity is an alternative with a separately configured ESO authentication model.
+
+Example ESO manifests (requires installed ESO supporting external-secrets.io/v1; adjust for older CRDs):
+
 ```yaml
-To ensure enterprise-grade security on AWS, hardcoded Kubernetes secrets should be avoided. Instead, we can utilize AWS Secrets Manager along with the Secrets Store CSI Driver [or external-secrets operator] to dynamically inject the GitHub App authentication parameters into the EKS Hub cluster.
-Here is the complete rewrite of the entire architectural implementation, factoring in AWS Secrets Manager, EKS IAM Roles for Service Accounts (IRSA), and Actions Runner Controller (ARC).
-------------------------------
-## 🧱 Architectural Prerequisites (AWS Console / CLI)## 1. Store the GitHub App Credentials in AWS Secrets Manager
-Create a secret named eks/github-runner-app containing your GitHub App configurations:
-
-aws secretsmanager create-secret --name eks/github-runner-app \
-  --description "GitHub App Credentials for EKS Self-Hosted Runners" \
-  --secret-string '{"app_id":"123456","app_installation_id":"78901234","app_private_key":"-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA...\n-----END RSA PRIVATE KEY-----"}'
-
-## 2. Create the IAM Policy & Attach it to the EKS Trust Policy
-Create an IAM Policy allowing the EKS runners/controller to read this specific secret:
-
-{
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Action": [
-                "secretsmanager:GetSecretValue",
-                "secretsmanager:DescribeSecret"
-            ],
-            "Resource": "arn:aws:secretsmanager:YOUR_REGION:YOUR_ACCOUNT_ID:secret:eks/github-runner-app-*"
-        }
-    ]
-}
-
-(Associate this IAM role with a service account in your arc-runners namespace using IRSA / EKS Pod Identities so Kubernetes can securely communicate with AWS Secrets Manager).
-------------------------------
-## ⚙️ Step 1: Sync AWS Secrets Manager to EKS via External Secrets
-We use the External Secrets Operator (ESO) to continuously sync our AWS Secrets Manager secret into a native Kubernetes secret named github-app-secret.
-Apply the following manifests to your EKS cluster:
-
-apiVersion: external-secrets.io/v1beta1kind: SecretStoremetadata:
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: arc-runners
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: secrets-sync-sa
+  namespace: arc-runners
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/eso-github-app
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
   name: aws-secretsmanager-store
-  namespace: arc-runnersspec:
+  namespace: arc-runners
+spec:
   provider:
     aws:
       service: SecretsManager
       region: YOUR_AWS_REGION
-      # Uses the EKS Node IAM role or attached Service Account Identity
       auth:
         jwt:
           serviceAccountRef:
             name: secrets-sync-sa
----apiVersion: external-secrets.io/v1beta1kind: ExternalSecretmetadata:
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
   name: github-app-external-secret
-  namespace: arc-runnersspec:
-  refreshInterval: "1h"
+  namespace: arc-runners
+spec:
+  refreshInterval: 1h
   secretStoreRef:
     name: aws-secretsmanager-store
     kind: SecretStore
   target:
-    name: github-app-secret # The name ARC will look for
+    name: github-app-secret
     creationPolicy: Owner
   data:
     - secretKey: github_app_id
@@ -67,103 +65,125 @@ apiVersion: external-secrets.io/v1beta1kind: SecretStoremetadata:
       remoteRef:
         key: eks/github-runner-app
         property: app_private_key
+```
 
-------------------------------
-## 🚀 Step 2: Deploy Actions Runner Controller (ARC)## Install the ARC Operator
+ESO creates a native Kubernetes Secret; restrict RBAC and enable appropriate encryption at rest. Confirm ExternalSecret readiness before installing the scale set.
 
-helm repo add actions-runner-controller https://jetstack.io --force-update
-helm repo update
+## 2. Install ARC
 
-helm upgrade --install arc-controller \
-    --namespace arc-systems \
-    --create-namespace \
-    actions-runner-controller/gha-runner-scale-set-controller
+```bash
+helm upgrade --install arc-controller --namespace arc-systems --create-namespace \
+  oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set-controller
+```
 
-## Deploy the Autoscale Runner Pool using the synced Secret
-Create a runner-values.yaml referencing the secure github-app-secret fetched from AWS:
+runner-values.yaml (replace URL with the trusted application repository or organization, not this public notes repository):
 
-# runner-values.yamlgithubConfigUrl: "https://github.com"githubConfigSecret: github-app-secret
-minRunners: 0  # Scale down to zero when no PRs are open to minimize EC2 costsmaxRunners: 10 # Cap the runners to prevent flooding your EKS network
+```yaml
+githubConfigUrl: "https://github.com/YOUR_ORG/YOUR_PRIVATE_APP_REPO"
+githubConfigSecret: github-app-secret
+minRunners: 0
+maxRunners: 10
 template:
   spec:
+    automountServiceAccountToken: false
     containers:
       - name: runner
         image: ghcr.io/actions/actions-runner:latest
         command: ["/home/runner/run.sh"]
         resources:
-          limits:
-            cpu: "2"
-            memory: 4Gi
           requests:
             cpu: "1"
             memory: 2Gi
+          limits:
+            cpu: "2"
+            memory: 4Gi
+```
 
-Deploy the scale set configuration:
+```bash
+helm upgrade --install eks-java-runner --namespace arc-runners --create-namespace \
+  -f runner-values.yaml \
+  oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
+```
 
-helm upgrade --install eks-java-runner \
-    --namespace arc-runners \
-    actions-runner-controller/gha-runner-scale-set \
-    -f runner-values.yaml
+Pin reviewed chart versions and runner image digest before production use. ARC scales on assigned jobs, not open PR count. Karpenter can provision underlying nodes when required.
 
-------------------------------
-## 📄 Step 3: The Complete PR Validation Workflow
-Save this file as .github/workflows/pr-validation.yml. This configuration runs on your EKS-hosted runner pool, fetches code, bypasses the internal ALB to contact SonarQube directly inside the cluster network, and flags PR violations.
+## 3. PR validation workflow template
 
+This is documentation, not an active workflow. Copy the YAML into .github/workflows/pr-validation.yml in a trusted private Java application repository only after configuring its prerequisites. Do not enable this internal runner workflow in the public notes repository.
+
+```yaml
 name: PR Validation (Java/Maven)
 on:
   pull_request:
-    branches: [ main ]
-    types: [ opened, synchronize, reopened ]
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: pr-validation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
   validate:
-    name: Java Code Quality & Security Scan
-    # Strictly targets the self-hosted runner pool provisioned inside your EKS Hub Cluster
-    runs-on: eks-java-runner 
-
+    name: Java Code Quality and Security
+    runs-on: eks-java-runner
+    timeout-minutes: 30
     steps:
-      # Step 1: Clean workspace & pull deep Git history (Essential for SonarQube blame tracking)
-      - name: Checkout Code
+      - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0 
-          clean: true
-
-      # Step 2: Secret Scanning (Fails PR early if hardcoded passwords/keys are pushed)
-      - name: Run Gitleaks (Secret Scanner)
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Secret scanning
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # Step 3: Setup Java JDK Environment & Auto-Cache Maven .m2 directories
-      - name: Set up JDK 17
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+      - name: Setup JDK
         uses: actions/setup-java@v4
         with:
-          java-version: '17' 
-          distribution: 'temurin' 
-          cache: 'maven' 
-
-      # Step 4: Run Java Linters
-      - name: Run Java Linter (Checkstyle/Spotless)
-        run: ./mvnw spotless:check || ./mvnw checkstyle:check || echo "No styling linter defined, skipping..."
-
-      # Step 5: Compile Code, Execute Unit Tests & Generate JaCoCo Code Coverage
-      - name: Execute Unit Tests & Compile
-        run: ./mvnw verify
-
-      # Step 6: SonarQube PR Native Analysis
-      # Bypasses the internal ALB entirely using the K8s internal ClusterIP DNS endpoint.
-      - name: Run SonarQube Analysis
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+      - name: Lint
+        run: ./mvnw -B spotless:check
+      - name: Compile, test and verify
+        run: ./mvnw -B verify
+      - name: Dependency vulnerability scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - name: SonarQube analysis and quality gate
         env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }} # Set up as a GitHub repo secret for the token interface
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
         run: |
-          ./mvnw sonar:sonar \
-            -Dsonar.host.url="http://cluster.local" \
+          ./mvnw -B sonar:sonar \
             -Dsonar.projectKey=your-java-app-key \
-            -Dsonar.projectName="Your EKS Java Application" \
-            -Dsonar.qualitygate.wait=true \
-            -Dsonar.pullrequest.key=${{ github.event.pull_request.number }} \
-            -Dsonar.pullrequest.branch=${{ github.event.pull_request.head.ref }} \
-            -Dsonar.pullrequest.base=${{ github.event.pull_request.base.ref }}
-
+            -Dsonar.qualitygate.wait=true
 ```
 
+### Prerequisites and enforcement
+
+- Configure Spotless in pom.xml, or replace the lint command with checkstyle:check if that is the configured linter. Never swallow lint failures.
+- Configure JaCoCo XML coverage and test execution in pom.xml; Maven verify alone does not guarantee coverage.
+- Ensure Trivy can discover Maven dependencies, including transitive dependencies; validate scanner output against the resolved dependency graph. Define an approved exception policy for vulnerabilities.
+- Set SONAR_HOST_URL to the actual internal service URL, e.g. http://sonarqube.sonarqube.svc.cluster.local:9000 (prefer TLS where configured). Confirm service name, namespace, port and network policy. Use a project-scoped analysis token. Native SonarQube Server PR analysis requires Developer Edition or higher; scanner can autodetect GitHub PR metadata.
+- Configure Gitleaks licensing if required for the organization and verify scan scope. Pin all actions to reviewed full commit SHAs before enabling; version tags above are illustrative and have not been runtime tested.
+- Configure branch protection/rulesets on main: require Java Code Quality and Security check, approvals and up-to-date branches as appropriate. Prevent unauthorized bypass. If merge queue is enabled, configure and test merge_group validation separately.
+- For untrusted public PRs, use a separate GitHub-hosted validation workflow without internal secrets. Do not treat a skipped internal job as successful mandatory validation.
+- Post-merge CI should build the image, scan it, push to ECR using OIDC, and propose a GitOps digest update. Argo CD reconciles after GitOps approval.
+
+## References
+
+- https://docs.github.com/en/actions/tutorials/use-actions-runner-controller/get-started
+- https://external-secrets.io/latest/provider/aws-secrets-manager/
+- https://docs.sonarsource.com/sonarqube-server/
+- https://trivy.dev/
+
+This template requires environment-specific configuration and testing before activation.
